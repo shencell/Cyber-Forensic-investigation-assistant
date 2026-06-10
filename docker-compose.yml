@@ -1,0 +1,51 @@
+# =============================================================================
+# Cyber Forensic & Legal Investigation Assistant
+# Multi-service composition: FastAPI backend + Streamlit frontend.
+# =============================================================================
+
+services:
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: cfli-backend
+    env_file:
+      - .env
+    environment:
+      # Override host-centric defaults for the container network.
+      - LOG_LEVEL=${LOG_LEVEL:-INFO}
+    ports:
+      - "8000:8000"
+    volumes:
+      # Persist SQLite, FAISS, Chroma and the HuggingFace model cache so they
+      # survive container restarts and are shared across rebuilds.
+      - backend_storage:/app/storage
+      # Mount the legal corpus so you can drop in new documents without rebuild.
+      - ./backend/data:/app/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/v1/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    restart: unless-stopped
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: cfli-frontend
+    environment:
+      # Inside the compose network the backend is reachable by service name.
+      - BACKEND_URL=http://backend:8000
+      - API_PREFIX=${API_PREFIX:-/api/v1}
+    ports:
+      - "8501:8501"
+    depends_on:
+      backend:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  backend_storage:
+    driver: local

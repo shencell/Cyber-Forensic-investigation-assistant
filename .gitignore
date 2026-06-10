@@ -1,0 +1,52 @@
+# ---- Python ----
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+dist/
+*.egg-info/
+.eggs/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# ---- Virtual environments ----
+.venv/
+venv/
+env/
+ENV/
+
+# ---- Environment / secrets ----
+.env
+*.env
+!.env.example
+
+# ---- Application data (generated at runtime) ----
+backend/storage/
+backend/**/storage/
+*.sqlite3
+*.db
+*.faiss
+*.index
+chroma/
+.chroma/
+
+# ---- HuggingFace / model caches ----
+.cache/
+hf_cache/
+*.bin
+
+# ---- Logs ----
+*.log
+logs/
+
+# ---- IDE / OS ----
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# ---- Local tooling (machine-specific absolute paths) ----
+.claude/
