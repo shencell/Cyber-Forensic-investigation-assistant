@@ -24,7 +24,10 @@ specialised agents, fronted by a custom **Hybrid Semantic Cache Middleware**
   2. LLM-based **contextual query rewriting** (history-aware).
   3. **Conditional caching** — dynamic queries bypass the cache entirely.
   4. **FAISS (vectors) + SQLite (metadata)** semantic lookup with a
-     **threshold** and **`last_accessed`** refresh on hit.
+     **threshold** and **`last_accessed`** refresh on hit. The vector layer is
+     powered by the [`hybrid-semantic-cache`](https://pypi.org/project/hybrid-semantic-cache/)
+     library, wrapped by an adapter that adds persistence, SQLite id-mapping,
+     and eviction support (see `backend/app/middleware/semantic_cache.py`).
   5. **LRU eviction** at a hard capacity limit.
 - **LangSmith** tracing (LLMOps), `.env`-driven config, async FastAPI, full
   Docker Compose deployment.
@@ -240,5 +243,6 @@ sanitizer, and the heuristic router.
 ## 🧰 Tech Stack
 
 FastAPI · Streamlit · LangChain · Google **Gemini 3.1 Flash-Lite** ·
-**multilingual-e5-base** · **ChromaDB** (docs) · **FAISS** (cache) · **SQLite** ·
+**multilingual-e5-base** · **ChromaDB** (docs) ·
+**hybrid-semantic-cache** + **FAISS** (cache) · **SQLite** ·
 **LangSmith** · Docker Compose.

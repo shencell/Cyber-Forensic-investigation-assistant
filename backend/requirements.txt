@@ -28,6 +28,8 @@ torch>=2.2.0
 # ----- Vector stores -----
 chromadb>=0.5.0
 faiss-cpu>=1.8.0
+# Vector layer of the semantic cache (FAISS IndexFlatIP + positional metadata).
+hybrid-semantic-cache>=0.1.1
 
 # ----- Relational DB -----
 SQLAlchemy>=2.0.30

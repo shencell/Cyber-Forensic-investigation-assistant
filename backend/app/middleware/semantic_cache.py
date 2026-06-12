@@ -1,25 +1,30 @@
-"""Hybrid semantic cache: FAISS (vectors) + SQLite (metadata) with LRU eviction.
+"""Hybrid semantic cache built on the ``hybrid-semantic-cache`` library.
 
-This is the core caching engine described in the architecture spec.
+Vector similarity search is delegated to
+:class:`hybrid_semantic_cache.vector_store.VectorStore` (FAISS ``IndexFlatIP``
+with a positional metadata list), while SQLite (:class:`SemanticCacheEntry`)
+remains the durable metadata store whose ``last_accessed`` column drives the
+LRU eviction policy.
 
-Design
-------
-* **FAISS** holds normalised e5 embeddings in an ``IndexIDMap2`` wrapping an
-  ``IndexFlatIP`` index. Because vectors are L2-normalised, inner product equals
-  cosine similarity. The FAISS *vector id* is the SQLite primary key, keeping
-  the two stores synchronised.
-* **SQLite** (:class:`SemanticCacheEntry`) holds the prompt, response, sources
-  and the ``last_accessed`` timestamp used for eviction.
+Adapter notes (library v0.1.1)
+------------------------------
+The library is deliberately minimal, so this adapter supplies the pieces the
+application needs on top of it:
 
-Flow
-----
-* ``search`` embeds the (already normalised + rewritten) query, finds the single
-  nearest neighbour, and returns a :class:`CacheHit` when similarity is at or
-  above the configured threshold. A hit refreshes ``last_accessed`` and bumps
-  ``hit_count``.
-* ``add`` inserts a new prompt/response pair. When the cache is at capacity it
-  first evicts the Least-Recently-Used row from *both* SQLite and FAISS, then
-  inserts the newcomer.
+* **Embedding injection** - vectors are produced by the project's multilingual
+  e5 embedder (including the model-required ``"query: "`` prefix) and handed to
+  the library pre-computed. The library's own ``TextEmbedder`` module is never
+  imported, so no second SentenceTransformer model is loaded into memory.
+* **ID mapping** - each positional metadata slot stores ``{"cache_id": pk}``,
+  linking a FAISS position to its SQLite row.
+* **Persistence** - v0.1.1 keeps everything in memory; the adapter saves the
+  FAISS index plus a JSON sidecar of positional ids, and restores both on boot.
+  If either artifact is missing or inconsistent, the cache resets to empty
+  (safe: it is only a cache) so FAISS and SQLite never drift apart.
+* **LRU eviction** - the library has no removal API and its metadata list is
+  positional, so eviction *rebuilds* the store from reconstructed vectors minus
+  the evicted entries. At cache scale (<= ``CACHE_MAX_RECORDS`` x 768 floats)
+  a rebuild is a few megabytes of memory copy - negligible.
 
 All public methods are synchronous and guarded by a re-entrant lock; async
 callers invoke them through ``run_in_threadpool``.
@@ -33,6 +38,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 import numpy as np
+from hybrid_semantic_cache.vector_store import VectorStore
 from sqlalchemy import func, select
 
 from app.config import Settings, get_settings
@@ -57,8 +63,33 @@ class CacheHit:
     hit_count: int = 0
 
 
+def rebuild_excluding(store: VectorStore, drop_ids: set[int], dimension: int) -> VectorStore:
+    """Return a fresh library ``VectorStore`` without the dropped cache ids.
+
+    ``IndexFlatIP`` supports ``reconstruct_n``, so the surviving vectors are
+    copied out and re-added in their original order, keeping the library's
+    positional metadata list aligned with the index.
+    """
+    fresh = VectorStore(dimension=dimension)
+    total = store.index.ntotal
+    if total == 0:
+        return fresh
+
+    vectors = store.index.reconstruct_n(0, total)
+    keep_rows = [
+        i
+        for i, meta in enumerate(store.metadata[:total])
+        if meta.get("cache_id") not in drop_ids
+    ]
+    if keep_rows:
+        kept_vectors = np.ascontiguousarray(vectors[keep_rows], dtype="float32")
+        kept_meta = [store.metadata[i] for i in keep_rows]
+        fresh.add_to_index(kept_vectors, kept_meta)
+    return fresh
+
+
 class SemanticCache:
-    """FAISS + SQLite semantic cache with an LRU eviction policy."""
+    """FAISS (via hybrid-semantic-cache) + SQLite cache with LRU eviction."""
 
     def __init__(
         self,
@@ -71,74 +102,106 @@ class SemanticCache:
         self._threshold = self._settings.cache_similarity_threshold
         self._max_records = self._settings.cache_max_records
         self._lock = threading.RLock()
-        self._index = None  # lazily built / loaded faiss index
+        self._store: VectorStore | None = None
 
-    # ------------------------------------------------------------------ index
-    def _new_index(self):
-        import faiss
+    # ------------------------------------------------------------------ store
+    def _ensure_store(self) -> VectorStore:
+        """Restore the vector store from disk, or start a consistent empty one."""
+        if self._store is not None:
+            return self._store
 
-        return faiss.IndexIDMap2(faiss.IndexFlatIP(self._dim))
+        restored = self._try_load_from_disk()
+        if restored is not None:
+            self._store = restored
+            logger.info(
+                "Restored semantic cache (%s vectors) via hybrid-semantic-cache.",
+                restored.index.ntotal,
+            )
+            return self._store
 
-    def _ensure_index(self):
-        """Load the FAISS index from disk, or create an empty one."""
-        if self._index is not None:
-            return self._index
-
-        import faiss
-
-        path = self._settings.faiss_index_path
-        if path.exists():
-            try:
-                self._index = faiss.read_index(str(path))
-                logger.info("Loaded FAISS cache index (%s vectors).", self._index.ntotal)
-            except Exception as exc:  # pragma: no cover - corrupt index recovery
-                logger.warning("Failed to read FAISS index (%s); recreating.", exc)
-                self._index = self._new_index()
+        # No (valid) on-disk state: start empty and purge any orphaned SQLite
+        # rows so the two stores remain in lock-step.
+        self._store = VectorStore(dimension=self._dim)
+        with session_scope() as session:
+            orphans = session.query(SemanticCacheEntry).delete()
+        if orphans:
+            logger.warning(
+                "Semantic cache reset: removed %s orphaned SQLite rows.", orphans
+            )
         else:
-            self._index = self._new_index()
-            logger.info("Created new empty FAISS cache index (dim=%s).", self._dim)
-        return self._index
+            logger.info("Created new empty semantic cache (dim=%s).", self._dim)
+        return self._store
 
-    def _persist_index(self) -> None:
+    def _try_load_from_disk(self) -> VectorStore | None:
+        """Load index + positional-id sidecar; ``None`` when absent/inconsistent."""
         import faiss
 
-        path = self._settings.faiss_index_path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        faiss.write_index(self._index, str(path))
+        index_path = self._settings.faiss_index_path
+        idmap_path = self._settings.faiss_idmap_path
+        if not (index_path.exists() and idmap_path.exists()):
+            return None
+
+        try:
+            index = faiss.read_index(str(index_path))
+            ids: list[int] = json.loads(idmap_path.read_text(encoding="utf-8"))
+            if index.d != self._dim or index.ntotal != len(ids):
+                raise ValueError(
+                    f"index(d={index.d}, n={index.ntotal}) does not match "
+                    f"sidecar(n={len(ids)}) / dim={self._dim}"
+                )
+            store = VectorStore(dimension=self._dim)
+            store.index = index
+            store.metadata = [{"cache_id": int(i)} for i in ids]
+            return store
+        except Exception as exc:
+            logger.warning("Could not restore semantic cache (%s); resetting.", exc)
+            return None
+
+    def _persist(self) -> None:
+        import faiss
+
+        index_path = self._settings.faiss_index_path
+        index_path.parent.mkdir(parents=True, exist_ok=True)
+        faiss.write_index(self._store.index, str(index_path))
+        ids = [meta["cache_id"] for meta in self._store.metadata]
+        self._settings.faiss_idmap_path.write_text(
+            json.dumps(ids), encoding="utf-8"
+        )
 
     def load(self) -> None:
-        """Eagerly initialise the index (called during app startup)."""
+        """Eagerly initialise the store (called during app startup)."""
         with self._lock:
-            self._ensure_index()
+            self._ensure_store()
 
     # ------------------------------------------------------------------ search
     def search(self, query_text: str) -> CacheHit | None:
         """Return a :class:`CacheHit` when a sufficiently similar entry exists."""
         with self._lock:
-            index = self._ensure_index()
-            if index.ntotal == 0:
+            store = self._ensure_store()
+            if store.index.ntotal == 0:
                 return None
 
-            vector = self._embeddings.embed_query_np(query_text).reshape(1, -1)
-            similarities, ids = index.search(vector, 1)
-            best_id = int(ids[0][0])
-            best_score = float(similarities[0][0])
+            vector = self._embeddings.embed_query_np(query_text)
+            score, meta = store.search(vector)
 
-            if best_id == -1 or best_score < self._threshold:
+            if meta is None or score < self._threshold:
                 logger.info(
                     "Cache MISS (best_score=%.4f < threshold=%.2f).",
-                    best_score,
+                    score,
                     self._threshold,
                 )
                 return None
 
-            # Fetch metadata + refresh LRU bookkeeping atomically.
+            cache_id = int(meta["cache_id"])
             with session_scope() as session:
-                entry = session.get(SemanticCacheEntry, best_id)
+                entry = session.get(SemanticCacheEntry, cache_id)
                 if entry is None:
                     # Drift: vector exists but row was removed. Drop the vector.
-                    logger.warning("FAISS/SQLite drift for id=%s; removing vector.", best_id)
-                    self._remove_vector(best_id)
+                    logger.warning(
+                        "FAISS/SQLite drift for id=%s; rebuilding store.", cache_id
+                    )
+                    self._store = rebuild_excluding(store, {cache_id}, self._dim)
+                    self._persist()
                     return None
 
                 entry.last_accessed = datetime.now(timezone.utc)
@@ -149,11 +212,11 @@ class SemanticCache:
                     response=entry.response,
                     agent=entry.agent,
                     sources=json.loads(entry.sources or "[]"),
-                    similarity=best_score,
+                    similarity=float(score),
                     hit_count=entry.hit_count,
                 )
 
-            logger.info("Cache HIT (id=%s, similarity=%.4f).", hit.vector_id, best_score)
+            logger.info("Cache HIT (id=%s, similarity=%.4f).", cache_id, score)
             return hit
 
     # --------------------------------------------------------------------- add
@@ -167,7 +230,7 @@ class SemanticCache:
     ) -> int:
         """Insert a new prompt/response pair, evicting LRU rows if at capacity."""
         with self._lock:
-            self._ensure_index()
+            self._ensure_store()
             self._evict_if_full()
 
             sources_json = json.dumps(sources or [], ensure_ascii=False)
@@ -190,51 +253,49 @@ class SemanticCache:
 
             # Embed against the normalised prompt so lookups/inserts are aligned.
             vector = self._embeddings.embed_query_np(normalized_prompt).reshape(1, -1)
-            self._index.add_with_ids(vector, np.array([new_id], dtype="int64"))
-            self._persist_index()
+            self._store.add_to_index(vector, [{"cache_id": new_id}])
+            self._persist()
 
-            logger.info("Cache STORE (id=%s, total=%s).", new_id, self._index.ntotal)
+            logger.info(
+                "Cache STORE (id=%s, total=%s).", new_id, self._store.index.ntotal
+            )
             return new_id
 
     # ---------------------------------------------------------------- eviction
     def _evict_if_full(self) -> None:
-        """Evict LRU rows from SQLite + FAISS until under capacity."""
+        """Evict LRU rows from SQLite and rebuild the vector store without them."""
         with session_scope() as session:
             count = session.scalar(select(func.count()).select_from(SemanticCacheEntry)) or 0
 
+        if count < self._max_records:
+            return
+
         # Leave room for the row we are about to insert.
-        while count >= self._max_records:
-            with session_scope() as session:
-                victim = session.scalar(
-                    select(SemanticCacheEntry).order_by(SemanticCacheEntry.last_accessed.asc()).limit(1)
-                )
-                if victim is None:
-                    return
-                victim_id = victim.id
+        n_evict = count - self._max_records + 1
+        with session_scope() as session:
+            victims = session.scalars(
+                select(SemanticCacheEntry)
+                .order_by(SemanticCacheEntry.last_accessed.asc())
+                .limit(n_evict)
+            ).all()
+            victim_ids = {v.id for v in victims}
+            for victim in victims:
                 session.delete(victim)
 
-            self._remove_vector(victim_id)
-            logger.info("LRU eviction: removed cache id=%s.", victim_id)
-            count -= 1
-
-    def _remove_vector(self, vector_id: int) -> None:
-        try:
-            self._index.remove_ids(np.array([vector_id], dtype="int64"))
-            self._persist_index()
-        except Exception as exc:  # pragma: no cover - defensive
-            logger.warning("Failed to remove vector id=%s from FAISS (%s).", vector_id, exc)
+        self._store = rebuild_excluding(self._store, victim_ids, self._dim)
+        logger.info("LRU eviction: removed cache ids=%s.", sorted(victim_ids))
 
     # ------------------------------------------------------------------- admin
     def stats(self) -> dict:
         """Return cache size/capacity statistics."""
         with self._lock:
-            index = self._ensure_index()
+            store = self._ensure_store()
             with session_scope() as session:
                 rows = session.scalar(select(func.count()).select_from(SemanticCacheEntry)) or 0
                 total_hits = session.scalar(select(func.sum(SemanticCacheEntry.hit_count))) or 0
             return {
                 "sqlite_records": int(rows),
-                "faiss_vectors": int(index.ntotal),
+                "faiss_vectors": int(store.index.ntotal),
                 "capacity": self._max_records,
                 "similarity_threshold": self._threshold,
                 "total_cache_hits": int(total_hits),
@@ -245,8 +306,8 @@ class SemanticCache:
         with self._lock:
             with session_scope() as session:
                 session.query(SemanticCacheEntry).delete()
-            self._index = self._new_index()
-            self._persist_index()
+            self._store = VectorStore(dimension=self._dim)
+            self._persist()
             logger.info("Semantic cache cleared.")
 
 
